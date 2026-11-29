@@ -11,7 +11,7 @@ A small Windows tool written in Python that keeps you from getting disconnected 
 Open **PowerShell** or **Command Prompt** and paste:
 
 ```bash
-curl -L -o anti_afk_hud.py https://raw.githubusercontent.com/<your-username>/<repo-name>/main/anti_afk_hud.py
+curl -L -o anti_afk_hud.py https://raw.githubusercontent.com/<rpgfk2000>/<repo-name>/main/anti_afk_hud.py
 ```
 
 Then run it:
