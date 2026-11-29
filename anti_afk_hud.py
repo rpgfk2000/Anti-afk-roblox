@@ -9,13 +9,19 @@ Anti-AFK Roblox avec HUD (Windows uniquement)
 - F7 : ajouter un point de clic à l'endroit de la souris (sur Roblox)
 - F8 : activer / désactiver    F9 : quitter
 - Le HUD reste au premier plan et se déplace par glisser-déposer
+- Profils par jeu : points, couleur et réglages sauvegardés pour chaque jeu
+  (fichier profiles.json à côté du script), avec détection automatique du jeu
 """
 
+import os
+import re
 import sys
+import json
 import time
 import queue
 import threading
 import tkinter as tk
+from tkinter import simpledialog, messagebox
 
 if sys.platform != "win32":
     sys.exit("Ce script fonctionne uniquement sous Windows.")
@@ -324,6 +330,60 @@ def hotkey_listener(q):
             q.put(msg.wParam)
 
 
+# ---------- Profils par jeu ----------
+PROFILE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                            "profiles.json")
+DEFAULT_PROFILE = "Par défaut"
+
+
+def load_profiles():
+    try:
+        with open(PROFILE_FILE, encoding="utf-8") as fh:
+            data = json.load(fh)
+        if isinstance(data.get("profiles"), dict) and data["profiles"]:
+            return data
+    except FileNotFoundError:
+        pass
+    except Exception:
+        # Fichier abîmé : on le garde de côté plutôt que de l'écraser
+        try:
+            os.replace(PROFILE_FILE, PROFILE_FILE + ".bak")
+        except OSError:
+            pass
+    return {"current": DEFAULT_PROFILE, "profiles": {DEFAULT_PROFILE: {}}}
+
+
+def save_profiles(data):
+    tmp = PROFILE_FILE + ".tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, ensure_ascii=False, indent=2)
+        os.replace(tmp, PROFILE_FILE)
+    except OSError:
+        pass
+
+
+_PLACE_RE = re.compile(r"[Jj]oining game '[^']*' place (\d+)")
+_PLACE_RE_ALT = re.compile(r"placeid[\s:=\\\"]+(\d+)", re.I)
+
+
+def detect_place_id():
+    """Lit le dernier log Roblox pour trouver l'ID du jeu (place) en cours."""
+    folder = os.path.join(os.environ.get("LOCALAPPDATA", ""), "Roblox", "logs")
+    try:
+        logs = [os.path.join(folder, f) for f in os.listdir(folder)
+                if f.endswith(".log")]
+        newest = max(logs, key=os.path.getmtime)
+        size = os.path.getsize(newest)
+        with open(newest, "rb") as fh:
+            fh.seek(max(0, size - 512_000))
+            text = fh.read().decode("utf-8", "ignore")
+    except (OSError, ValueError):
+        return None
+    found = _PLACE_RE.findall(text) or _PLACE_RE_ALT.findall(text)
+    return int(found[-1]) if found else None
+
+
 # ---------- HUD ----------
 BG = "#14161c"
 PANEL = "#1e2129"
@@ -360,6 +420,15 @@ class HUD:
         self.fast_active = False
         self.keys = queue.Queue()
 
+        self.data = load_profiles()
+        self.cur = self.data.get("current")
+        if self.cur not in self.data["profiles"]:
+            self.cur = next(iter(self.data["profiles"]))
+        self.place_id = None
+        self.last_auto_pid = None
+        self._next_save_check = 0.0
+        self._next_place_check = 0.0
+
         self.root = tk.Tk()
         self.root.overrideredirect(True)
         self.root.attributes("-topmost", True)
@@ -368,6 +437,7 @@ class HUD:
         self.root.geometry("+30+30")
 
         self._build()
+        self.apply_settings(self.data["profiles"][self.cur])
         threading.Thread(target=hotkey_listener, args=(self.keys,),
                          daemon=True).start()
         self._tick()
@@ -393,10 +463,33 @@ class HUD:
                                font=("Segoe UI", 11, "bold"), anchor="w")
         self.status.pack(fill="x", pady=(6, 4))
 
+        # --- Profil (jeu) ---
+        pf = tk.Frame(f, bg=BG)
+        pf.pack(fill="x", pady=(0, 6))
+        tk.Label(pf, text="🎮", fg=FG, bg=BG,
+                 font=("Segoe UI", 10)).pack(side="left")
+        self.profile_var = tk.StringVar(value=self.cur)
+        self.profile_menu = tk.OptionMenu(pf, self.profile_var, self.cur)
+        self.profile_menu.config(bg=PANEL, fg=FG, activebackground=PANEL,
+                                 activeforeground=FG, relief="flat", width=13,
+                                 highlightthickness=0, anchor="w",
+                                 font=("Segoe UI", 9, "bold"))
+        self.profile_menu["menu"].config(bg=PANEL, fg=FG)
+        self.profile_menu.pack(side="left", padx=(4, 4), fill="x", expand=True)
+        for txt, cmd, tip in (("+", self.new_profile, "nouveau"),
+                              ("🔗", self.link_place, "lier"),
+                              ("🗑", self.delete_profile, "suppr")):
+            tk.Button(pf, text=txt, command=cmd, bg=PANEL, fg=FG, width=2,
+                      activebackground=PANEL, activeforeground=FG,
+                      relief="flat", font=("Segoe UI", 9),
+                      cursor="hand2").pack(side="left", padx=1)
+        self._rebuild_profile_menu()
+
         info = tk.Frame(f, bg=PANEL, padx=10, pady=6)
         info.pack(fill="x")
         self.lbl_time = self._row(info, "Durée", "00:00")
         self.lbl_roblox = self._row(info, "Roblox", "…")
+        self.lbl_place = self._row(info, "Jeu détecté", "--")
 
         # --- Bloc touche anti-AFK ---
         self.key_on = tk.BooleanVar(value=True)
@@ -529,6 +622,160 @@ class HUD:
 
     def click_delay(self):
         return self._int(self.click_interval, 10, 60000, 50) / 1000
+
+    # ----- Profils -----
+    def _set_spin(self, spin, value):
+        spin.delete(0, "end")
+        spin.insert(0, str(value))
+
+    def collect_settings(self):
+        return {
+            "points": [[round(x, 5), round(y, 5)] for x, y in self.points],
+            "purple": list(self.purple),
+            "tolerance": self._int(self.tolerance, 10, 200, 45),
+            "key": self.key.get(),
+            "key_interval": self._int(self.key_interval, 1, 19, 10),
+            "click_interval": self._int(self.click_interval, 0, 60000, 20),
+            "key_on": self.key_on.get(),
+            "click_on": self.click_on.get(),
+            "circle_on": self.circle_on.get(),
+            "restore": self.restore_var.get(),
+        }
+
+    def apply_settings(self, d):
+        self.points = [tuple(p) for p in d.get("points", [])]
+        self.point_idx = 0
+        self.purple = tuple(d.get("purple", DEFAULT_PURPLE))
+        self.swatch.config(bg="#%02x%02x%02x" % self.purple)
+        self._set_spin(self.tolerance, d.get("tolerance", 45))
+        self.key.set(d.get("key", "F13") if d.get("key") in KEYS else "F13")
+        self._set_spin(self.key_interval, d.get("key_interval", 10))
+        self._set_spin(self.click_interval, d.get("click_interval", 20))
+        self.key_on.set(d.get("key_on", True))
+        self.click_on.set(d.get("click_on", True))
+        self.circle_on.set(d.get("circle_on", True))
+        self.restore_var.set(d.get("restore", False))
+        self._show_points()
+
+    def save_current(self):
+        prof = self.data["profiles"].setdefault(self.cur, {})
+        prof.update(self.collect_settings())
+        self.data["current"] = self.cur
+        save_profiles(self.data)
+
+    def _rebuild_profile_menu(self):
+        menu = self.profile_menu["menu"]
+        menu.delete(0, "end")
+        for name in sorted(self.data["profiles"], key=str.lower):
+            menu.add_command(label=name,
+                             command=lambda n=name: self.switch_profile(n))
+        self.profile_var.set(self.cur)
+
+    def switch_profile(self, name, auto=False):
+        if name not in self.data["profiles"]:
+            return
+        if name != self.cur:
+            self.save_current()
+            self.cur = name
+            self.apply_settings(self.data["profiles"][name])
+            self.data["current"] = name
+            save_profiles(self.data)
+        self.profile_var.set(name)
+        self._flash(f"Profil « {name} » chargé"
+                    + (" automatiquement." if auto else "."))
+
+    def _ask(self, title, prompt, initial=""):
+        # Le HUD est « toujours devant » : on le relâche le temps de la question
+        self.root.attributes("-topmost", False)
+        try:
+            return simpledialog.askstring(title, prompt, parent=self.root,
+                                          initialvalue=initial)
+        finally:
+            self.root.attributes("-topmost", True)
+
+    def new_profile(self):
+        name = self._ask("Nouveau profil", "Nom du jeu :")
+        name = (name or "").strip()[:30]
+        if not name:
+            return
+        if name in self.data["profiles"]:
+            self.switch_profile(name)
+            return
+        self.save_current()
+        self.data["profiles"][name] = {}
+        self.cur = name
+        self.apply_settings({})
+        if self.place_id and not self._profile_for_place(self.place_id):
+            self.data["profiles"][name]["place_id"] = self.place_id
+        self.save_current()
+        self._rebuild_profile_menu()
+        linked = self.data["profiles"][name].get("place_id")
+        self._flash(f"Profil « {name} » créé"
+                    + (f", lié au jeu {linked}." if linked else "."))
+
+    def delete_profile(self):
+        if len(self.data["profiles"]) <= 1:
+            self._flash("Impossible de supprimer le dernier profil.", ORANGE)
+            return
+        self.root.attributes("-topmost", False)
+        try:
+            ok = messagebox.askyesno("Supprimer",
+                                     f"Supprimer le profil « {self.cur} » ?",
+                                     parent=self.root)
+        finally:
+            self.root.attributes("-topmost", True)
+        if not ok:
+            return
+        del self.data["profiles"][self.cur]
+        self.cur = sorted(self.data["profiles"], key=str.lower)[0]
+        self.apply_settings(self.data["profiles"][self.cur])
+        self.data["current"] = self.cur
+        save_profiles(self.data)
+        self._rebuild_profile_menu()
+
+    def _profile_for_place(self, pid):
+        for name, prof in self.data["profiles"].items():
+            if prof.get("place_id") == pid:
+                return name
+        return None
+
+    def link_place(self):
+        """Lie le jeu détecté au profil actuel (chargement auto la prochaine fois)."""
+        if not self.place_id:
+            self._flash("Aucun jeu détecté : lance un jeu Roblox d'abord.",
+                        ORANGE)
+            return
+        for prof in self.data["profiles"].values():
+            if prof.get("place_id") == self.place_id:
+                prof.pop("place_id")
+        self.data["profiles"][self.cur]["place_id"] = self.place_id
+        self.last_auto_pid = self.place_id
+        self.save_current()
+        self._flash(f"Jeu {self.place_id} lié au profil « {self.cur} ».")
+
+    def _flash(self, text, color=GREEN):
+        self.hint.config(text=text, fg=color)
+        self.root.after(3500, lambda: self.hint.config(text="", fg=ORANGE))
+
+    def _profile_upkeep(self, found):
+        now = time.time()
+        if now >= self._next_place_check:
+            self._next_place_check = now + 5
+            self.place_id = detect_place_id() if found else None
+            self.lbl_place.config(text=str(self.place_id) if self.place_id
+                                  else "--")
+            pid = self.place_id
+            if pid and pid != self.last_auto_pid:
+                self.last_auto_pid = pid
+                name = self._profile_for_place(pid)
+                if name and name != self.cur:
+                    self.switch_profile(name, auto=True)
+        if now >= self._next_save_check:
+            self._next_save_check = now + 3
+            saved = self.data["profiles"].get(self.cur, {})
+            current = self.collect_settings()
+            if any(saved.get(k) != v for k, v in current.items()):
+                self.save_current()
 
     # ----- Points de clic -----
     def _show_points(self):
@@ -741,6 +988,7 @@ class HUD:
         found = bool(find_roblox())
         self.lbl_roblox.config(text="détecté" if found else "introuvable",
                                fg=GREEN if found else RED)
+        self._profile_upkeep(found)
 
         if self.running:
             now = time.time()
@@ -764,6 +1012,7 @@ class HUD:
         self.root.after(250, self._tick)
 
     def quit(self):
+        self.save_current()
         self.root.destroy()
 
     def run(self):
